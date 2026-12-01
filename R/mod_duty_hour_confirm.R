@@ -34,7 +34,10 @@ NULL
 #' @export
 mod_duty_hour_confirm_ui <- function(id) {
   ns <- NS(id)
-  uiOutput(ns("body"))
+  tagList(
+    uiOutput(ns("body")),
+    uiOutput(ns("batch"))
+  )
 }
 
 #' Duty-hour confirm/edit form module server
@@ -189,6 +192,12 @@ mod_duty_hour_confirm_server <- function(id, resident_id, entries_r, amion_block
         ))),
         textAreaInput(ns("notes"), "Notes (optional)", value = if (is.na(day$notes)) "" else day$notes, rows = 2),
         div(class = "d-flex gap-2 mt-2 align-items-center flex-wrap",
+          actionButton(ns("prev_day"), HTML("&lsaquo; Prev day"),
+                       class = "btn btn-outline-secondary btn-sm",
+                       disabled = if (as.Date(day$Date, origin = "1970-01-01") <= .nav_lo()) NA else NULL),
+          actionButton(ns("next_day"), HTML("Next day &rsaquo;"),
+                       class = "btn btn-outline-secondary btn-sm",
+                       disabled = if (as.Date(day$Date, origin = "1970-01-01") >= Sys.Date()) NA else NULL),
           actionButton(ns("save_next"), if (manual) "Save" else "Save & Next", class = "btn btn-primary"),
           if (!is.na(day$Hours))
             actionButton(ns("confirm_as_shown"), "Confirm as shown", class = "btn btn-outline-secondary"),
@@ -202,6 +211,42 @@ mod_duty_hour_confirm_server <- function(id, resident_id, entries_r, amion_block
         )
       )
     })
+
+    # Upper bound of the queue / day navigation: queue_through (a Date or a
+    # reactive returning one) when given, otherwise today, never past today.
+    .queue_upper <- function() {
+      v <- if (is.function(queue_through)) queue_through() else queue_through
+      if (is.null(v) || length(v) != 1 || is.na(v)) Sys.Date() else min(as.Date(v), Sys.Date())
+    }
+
+    # Earliest day navigation / batch can reach: the first day Amion has a
+    # block for this resident (nothing before it is confirmable).
+    .nav_lo <- function() {
+      db <- amion_blocks_r()
+      if (nrow(db) > 0) min(db$Date, na.rm = TRUE) else Sys.Date()
+    }
+
+    # Build the duty_hour_log field list for one day's write. Shared by the
+    # interactive save and the batch "confirm as shown" path so the two can't
+    # drift. `category` is a DUTY_HOUR_CATEGORY_CODES *name* (e.g. "ICU");
+    # anything unrecognized falls back to "Elective", matching the form.
+    .dh_fields <- function(day_date, category, start_colon, end_colon,
+                           hours_val, moon_val, home_val, notes, source_label) {
+      cat_name <- if (!is.na(category) && category %in% names(DUTY_HOUR_CATEGORY_CODES))
+                    category else "Elective"
+      list(
+        dh_date = as.character(as.Date(day_date, origin = "1970-01-01")),
+        dh_category = unname(DUTY_HOUR_CATEGORY_CODES[cat_name]),
+        dh_start_time = start_colon,
+        dh_end_time = end_colon,
+        dh_hours = hours_val,
+        dh_moonlighting_hours = moon_val,
+        dh_home_hours = home_val,
+        dh_source = unname(DUTY_HOUR_SOURCE_CODES[source_label]),
+        dh_notes = notes,
+        dh_confirmed_at = format(Sys.time(), "%Y-%m-%d %H:%M:%S")
+      )
+    }
 
     .build_and_save <- function(day, category, start_colon, end_colon, hours_val, moon_val, home_val, notes) {
       entries <- entries_r()
@@ -218,23 +263,18 @@ mod_duty_hour_confirm_server <- function(id, resident_id, entries_r, amion_block
         isTRUE(all.equal(ifelse(is.na(home_val), 0, home_val), ifelse(is.na(day$home), 0, day$home)))
       source_label <- if (unchanged) "Resident confirmed" else "Resident entered"
 
-      fields <- list(
-        dh_date = as.character(day$Date),
-        dh_category = unname(DUTY_HOUR_CATEGORY_CODES[category]),
-        dh_start_time = start_colon,
-        dh_end_time = end_colon,
-        dh_hours = hours_val,
-        dh_moonlighting_hours = moon_val,
-        dh_home_hours = home_val,
-        dh_source = unname(DUTY_HOUR_SOURCE_CODES[source_label]),
-        dh_notes = notes,
-        dh_confirmed_at = format(Sys.time(), "%Y-%m-%d %H:%M:%S")
-      )
+      fields <- .dh_fields(day$Date, category, start_colon, end_colon,
+                           hours_val, moon_val, home_val, notes, source_label)
       result <- gmed::rc_save_instance(resident_id(), "duty_hour_log", instance, fields,
                                        redcap_url = redcap_url, rdm_token = rdm_token)
       if (isTRUE(result$success)) {
         refresh(refresh() + 1)
-        selected_date(NULL)  # always return to queue-oldest view after a save
+        # Finishing a day advances to the next calendar day, so the resident can
+        # work straight through (and step back/forward) instead of being dropped
+        # back to the queue. Past the upper bound there's nothing left, so fall
+        # back to the oldest-unconfirmed view (which shows "all caught up").
+        nxt <- as.Date(day$Date, origin = "1970-01-01") + 1
+        if (nxt <= .queue_upper()) selected_date(nxt) else selected_date(NULL)
         showNotification("Saved.", type = "message", duration = 2)
       } else {
         showNotification(paste("Save failed:", result$message), type = "error", duration = NULL)
@@ -265,6 +305,107 @@ mod_duty_hour_confirm_server <- function(id, resident_id, entries_r, amion_block
 
     observeEvent(input$back_to_queue, {
       selected_date(NULL)
+    })
+
+    # Step one day back / forward, staying in the day view. Bounded by the
+    # earliest Amion day and today.
+    observeEvent(input$prev_day, {
+      d <- current_day(); req(d)
+      cur <- as.Date(d$Date, origin = "1970-01-01")
+      if (cur > .nav_lo()) selected_date(cur - 1)
+    })
+    observeEvent(input$next_day, {
+      d <- current_day(); req(d)
+      cur <- as.Date(d$Date, origin = "1970-01-01")
+      if (cur < Sys.Date()) selected_date(cur + 1)
+    })
+
+    # ── Batch confirm: accept a whole range of scheduled days at once ────────
+    # Confirms every scheduled (non-off) day in the chosen range exactly as
+    # Amion has it, skipping days already saved. The date range defaults to the
+    # queue's own start (the gate's review window) or, on the full Duty Hours
+    # page, the academic-year start (July 1) — editable back to the earliest
+    # Amion day either way.
+    batch_result <- reactiveVal(NULL)
+
+    output$batch <- renderUI({
+      db <- amion_blocks_r()
+      if (nrow(db) == 0) return(NULL)
+      lo <- min(db$Date, na.rm = TRUE)
+      qf <- if (is.function(queue_from)) queue_from() else queue_from
+      base_from <- if (is.null(qf) || length(qf) != 1 || is.na(qf))
+                     .att_academic_year_start(Sys.Date()) else as.Date(qf)
+      def_from <- max(base_from, lo)
+      def_to   <- .queue_upper()
+      tags$details(
+        class = "mt-4",
+        style = "border:1px solid #e6e9ec; border-radius:6px; padding:10px 14px;",
+        tags$summary(style = "cursor:pointer; font-weight:600;",
+          "Confirm several days at once"),
+        tags$p(class = "text-muted small", style = "margin-top:8px;",
+          "Confirms every scheduled day in the range below exactly as Amion has it. ",
+          "Days you've already saved, and days off, are left alone. ",
+          tags$strong("Only use this for days that matched your Amion schedule"),
+          " — edit individual days above if any were different."),
+        shiny::dateRangeInput(ns("batch_range"), NULL,
+                              start = def_from, end = def_to,
+                              min = lo, max = Sys.Date(), weekstart = 1),
+        actionButton(ns("batch_confirm"), "Confirm scheduled days as shown",
+                     class = "btn btn-outline-primary btn-sm"),
+        uiOutput(ns("batch_status"))
+      )
+    })
+
+    observeEvent(input$batch_confirm, {
+      rng <- input$batch_range
+      req(length(rng) == 2, !any(is.na(rng)))
+      from <- as.Date(rng[1]); to <- min(as.Date(rng[2]), Sys.Date())
+      db <- amion_blocks_r(); req(nrow(db) > 0)
+
+      # Scheduled days in range, dropping days that are entirely off in Amion.
+      off       <- tapply(db$source %in% .DUTY_OFF_SOURCES, db$Date, all)
+      off_dates <- as.Date(names(off)[off])
+      days <- sort(unique(db$Date[db$Date >= from & db$Date <= to &
+                                    !db$Date %in% off_dates]))
+      covered <- as.Date(entries_r()$dh_date, origin = "1970-01-01")
+      days <- days[!days %in% covered]
+
+      if (length(days) == 0) {
+        batch_result(list(ok = TRUE,
+          text = "Nothing to confirm — every scheduled day in that range is already saved."))
+        return()
+      }
+
+      next_inst <- max(c(0, entries_r()$redcap_repeat_instance), na.rm = TRUE)
+      n_ok <- 0L; n_skip <- 0L
+      shiny::withProgress(message = "Confirming duty hours…", value = 0, {
+        for (i in seq_along(days)) {
+          d <- as.Date(days[i], origin = "1970-01-01")
+          shiny::incProgress(1 / length(days), detail = format(d, "%b %d"))
+          day <- day_for_date(d)
+          if (is.null(day) || is.na(day$Hours)) { n_skip <- n_skip + 1L; next }
+          next_inst <- next_inst + 1
+          fields <- .dh_fields(d, day$category,
+                               .dh_hhmm_to_colon(day$start_hhmm),
+                               .dh_hhmm_to_colon(day$end_hhmm),
+                               day$Hours, NA, NA, NA_character_, "Resident confirmed")
+          res <- gmed::rc_save_instance(resident_id(), "duty_hour_log", next_inst, fields,
+                                        redcap_url = redcap_url, rdm_token = rdm_token)
+          if (isTRUE(res$success)) n_ok <- n_ok + 1L
+          else { n_skip <- n_skip + 1L; next_inst <- next_inst - 1 }
+        }
+      })
+
+      refresh(refresh() + 1)
+      batch_result(list(ok = n_ok > 0, text = sprintf(
+        "Confirmed %d day%s%s.", n_ok, if (n_ok == 1) "" else "s",
+        if (n_skip > 0) sprintf(" (%d skipped — no Amion schedule, or the save failed)", n_skip) else "")))
+    })
+
+    output$batch_status <- renderUI({
+      r <- batch_result(); if (is.null(r)) return(NULL)
+      tags$p(class = paste0("mt-2 small ", if (isTRUE(r$ok)) "text-success" else "text-danger"),
+             r$text)
     })
   })
 }
