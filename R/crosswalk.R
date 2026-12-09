@@ -60,6 +60,13 @@ get_amion_crosswalk <- function(rdm_token, redcap_url, verified_only = TRUE,
 
   dat <- gmed::calculate_resident_level(dat)
 
+  # calculate_resident_level() returns the frame unchanged (no Level column)
+  # when it is empty — which happens here whenever the filters above leave no
+  # rows, e.g. no amion-verified residents in this read. Add an empty Level so
+  # the select still yields the documented columns instead of erroring with
+  # "Column `Level` doesn't exist".
+  if (!"Level" %in% names(dat)) dat$Level <- character(nrow(dat))
+
   dat[, c("record_id", "name", "amion_staff_id", "amion_verified",
           "amion_match_date", "Level")]
 }
