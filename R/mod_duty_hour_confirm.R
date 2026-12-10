@@ -158,16 +158,22 @@ mod_duty_hour_confirm_server <- function(id, resident_id, entries_r, amion_block
           # Shiny.setInputValue(). Its .value is spec-guaranteed "HH:MM"
           # (24h, zero-padded) regardless of the browser's locale/display
           # format, matching .dh_hhmm_to_colon()'s output exactly.
+          # onchange also fires a `time_edited` event (event-priority so it
+          # re-triggers even on an identical value) which drives the
+          # server-side hours recompute below. The event fires ONLY on a real
+          # user edit — the init Shiny.setInputValue() at render is a
+          # programmatic set that raises no change event, so pre-filled hours a
+          # resident never touches are never clobbered.
           column(3, tags$div(class = "form-group",
                              tags$label("Start time"),
                              tags$input(type = "time", class = "form-control", id = ns("start_time"),
                                        value = .dh_hhmm_to_colon(day$start_hhmm),
-                                       onchange = sprintf("Shiny.setInputValue('%s', this.value)", ns("start_time"))))),
+                                       onchange = sprintf("Shiny.setInputValue('%s', this.value); Shiny.setInputValue('%s', Math.random(), {priority:'event'})", ns("start_time"), ns("time_edited"))))),
           column(3, tags$div(class = "form-group",
                              tags$label("End time"),
                              tags$input(type = "time", class = "form-control", id = ns("end_time"),
                                        value = .dh_hhmm_to_colon(day$end_hhmm),
-                                       onchange = sprintf("Shiny.setInputValue('%s', this.value)", ns("end_time")))))
+                                       onchange = sprintf("Shiny.setInputValue('%s', this.value); Shiny.setInputValue('%s', Math.random(), {priority:'event'})", ns("end_time"), ns("time_edited")))))
         ),
         fluidRow(
           column(4, numericInput(ns("hours"), "Total hours (this rotation/category)",
@@ -177,6 +183,9 @@ mod_duty_hour_confirm_server <- function(id, resident_id, entries_r, amion_block
           column(4, numericInput(ns("home_hours"), "+ At-home chart-review hours",
                                  value = if (is.na(day$home)) NA else day$home, min = 0, max = 24, step = 0.5))
         ),
+        p(class = "text-muted small", style = "margin-top: -8px;",
+          "Total hours updates automatically when you change the start or end time above — ",
+          "override it if you need to subtract a break. Moonlighting and at-home hours are separate (below)."),
         p(class = "text-muted small", style = "margin-top: -8px;",
           "Leave moonlighting/at-home blank if none — both are optional, and both add on top of your regular hours above, they don't replace them."),
         # The onchange handlers above keep input$start_time/end_time live
@@ -303,6 +312,21 @@ mod_duty_hour_confirm_server <- function(id, resident_id, entries_r, amion_block
       )
     })
 
+    # Keep Total hours in step with the Start/End times (Issue 4a). Fires only
+    # on a real user edit of either time (see the onchange note in the UI), so
+    # it never overrides pre-filled hours on load — and the resident can still
+    # type a different number afterward (e.g. to subtract a break). Hours come
+    # from the exported duty_hour_duration() helper (handles overnight wrap),
+    # fed the HHMM form it expects via .time_to_hhmm().
+    observeEvent(input$time_edited, {
+      s <- .time_to_hhmm(input$start_time)
+      e <- .time_to_hhmm(input$end_time)
+      req(length(s) == 1, length(e) == 1, !is.na(s), !is.na(e))
+      hrs <- duty_hour_duration(s, e)
+      req(!is.na(hrs))
+      shiny::updateNumericInput(session, "hours", value = round(hrs, 2))
+    })
+
     observeEvent(input$back_to_queue, {
       selected_date(NULL)
     })
@@ -320,13 +344,35 @@ mod_duty_hour_confirm_server <- function(id, resident_id, entries_r, amion_block
       if (cur < Sys.Date()) selected_date(cur + 1)
     })
 
-    # ── Batch confirm: accept a whole range of scheduled days at once ────────
-    # Confirms every scheduled (non-off) day in the chosen range exactly as
-    # Amion has it, skipping days already saved. The date range defaults to the
-    # queue's own start (the gate's review window) or, on the full Duty Hours
-    # page, the academic-year start (July 1) — editable back to the earliest
-    # Amion day either way.
-    batch_result <- reactiveVal(NULL)
+    # ── Batch confirm / batch edit: apply to a whole range at once ───────────
+    # Two paths, both acting only on scheduled (non-off) days in a date range
+    # and both leaving already-saved days alone:
+    #   • batch confirm — accept every day exactly as Amion has it
+    #     ("Resident confirmed").
+    #   • batch edit (Issue 4b) — write the SAME custom category/times/hours to
+    #     every day in range ("Resident entered"), for stretches that ran the
+    #     same way but not how Amion planned them.
+    # The date range defaults to the queue's own start (the gate's review
+    # window) or, on the full Duty Hours page, the academic-year start (July 1)
+    # — editable back to the earliest Amion day either way.
+    batch_result      <- reactiveVal(NULL)
+    batch_edit_result <- reactiveVal(NULL)
+
+    # Scheduled (non-off) days in [from, to], never past today, with days the
+    # resident has already saved dropped. Shared by both batch paths so their
+    # day-selection rule can't drift (same "scheduled day" rule as
+    # build_resident_activity()).
+    .scheduled_days <- function(from, to) {
+      db <- amion_blocks_r()
+      if (nrow(db) == 0) return(as.Date(character()))
+      from <- as.Date(from); to <- min(as.Date(to), Sys.Date())
+      off       <- tapply(db$source %in% .DUTY_OFF_SOURCES, db$Date, all)
+      off_dates <- as.Date(names(off)[off])
+      days <- sort(unique(db$Date[db$Date >= from & db$Date <= to &
+                                    !db$Date %in% off_dates]))
+      covered <- as.Date(entries_r()$dh_date, origin = "1970-01-01")
+      days[!days %in% covered]
+    }
 
     output$batch <- renderUI({
       db <- amion_blocks_r()
@@ -337,38 +383,72 @@ mod_duty_hour_confirm_server <- function(id, resident_id, entries_r, amion_block
                      .att_academic_year_start(Sys.Date()) else as.Date(qf)
       def_from <- max(base_from, lo)
       def_to   <- .queue_upper()
-      tags$details(
-        class = "mt-4",
-        style = "border:1px solid #e6e9ec; border-radius:6px; padding:10px 14px;",
-        tags$summary(style = "cursor:pointer; font-weight:600;",
-          "Confirm several days at once"),
-        tags$p(class = "text-muted small", style = "margin-top:8px;",
-          "Confirms every scheduled day in the range below exactly as Amion has it. ",
-          "Days you've already saved, and days off, are left alone. ",
-          tags$strong("Only use this for days that matched your Amion schedule"),
-          " — edit individual days above if any were different."),
-        shiny::dateRangeInput(ns("batch_range"), NULL,
-                              start = def_from, end = def_to,
-                              min = lo, max = Sys.Date(), weekstart = 1),
-        actionButton(ns("batch_confirm"), "Confirm scheduled days as shown",
-                     class = "btn btn-outline-primary btn-sm"),
-        uiOutput(ns("batch_status"))
+      tagList(
+        tags$details(
+          class = "mt-4",
+          style = "border:1px solid #e6e9ec; border-radius:6px; padding:10px 14px;",
+          tags$summary(style = "cursor:pointer; font-weight:600;",
+            "Confirm several days at once"),
+          tags$p(class = "text-muted small", style = "margin-top:8px;",
+            "Confirms every scheduled day in the range below exactly as Amion has it. ",
+            "Days you've already saved, and days off, are left alone. ",
+            tags$strong("Only use this for days that matched your Amion schedule"),
+            " — edit individual days above if any were different."),
+          shiny::dateRangeInput(ns("batch_range"), NULL,
+                                start = def_from, end = def_to,
+                                min = lo, max = Sys.Date(), weekstart = 1),
+          actionButton(ns("batch_confirm"), "Confirm scheduled days as shown",
+                       class = "btn btn-outline-primary btn-sm"),
+          uiOutput(ns("batch_status"))
+        ),
+        tags$details(
+          class = "mt-3",
+          style = "border:1px solid #e6e9ec; border-radius:6px; padding:10px 14px;",
+          tags$summary(style = "cursor:pointer; font-weight:600;",
+            "Apply the same custom hours to several days"),
+          tags$p(class = "text-muted small", style = "margin-top:8px;",
+            "Use this when a stretch of days all ran the same way but ",
+            tags$em("not"), " how Amion had them — e.g. you actually worked ",
+            "07:00–19:00 in the ICU every day for a week. Enter it once below and ",
+            "it's written to every scheduled day in the range (hours computed ",
+            "from the times). ",
+            tags$strong("Days you've already saved, and days off, are left alone.")),
+          fluidRow(
+            column(6, shiny::dateRangeInput(ns("batch_edit_range"), "Date range",
+                                            start = def_from, end = def_to,
+                                            min = lo, max = Sys.Date(), weekstart = 1)),
+            column(6, selectInput(ns("batch_edit_category"), "Category",
+                                  choices = names(DUTY_HOUR_CATEGORY_UI_CHOICES),
+                                  selected = "Elective"))
+          ),
+          fluidRow(
+            column(3, tags$div(class = "form-group",
+                               tags$label("Start time"),
+                               tags$input(type = "time", class = "form-control",
+                                          id = ns("batch_edit_start"),
+                                          onchange = sprintf("Shiny.setInputValue('%s', this.value)", ns("batch_edit_start"))))),
+            column(3, tags$div(class = "form-group",
+                               tags$label("End time"),
+                               tags$input(type = "time", class = "form-control",
+                                          id = ns("batch_edit_end"),
+                                          onchange = sprintf("Shiny.setInputValue('%s', this.value)", ns("batch_edit_end"))))),
+            column(3, numericInput(ns("batch_edit_moon"), "+ Moonlighting hours",
+                                   value = NA, min = 0, max = 24, step = 0.5)),
+            column(3, numericInput(ns("batch_edit_home"), "+ At-home hours",
+                                   value = NA, min = 0, max = 24, step = 0.5))
+          ),
+          textAreaInput(ns("batch_edit_notes"), "Notes (optional)", value = "", rows = 2),
+          actionButton(ns("batch_edit_apply"), "Apply to scheduled days in range",
+                       class = "btn btn-outline-primary btn-sm"),
+          uiOutput(ns("batch_edit_status"))
+        )
       )
     })
 
     observeEvent(input$batch_confirm, {
       rng <- input$batch_range
       req(length(rng) == 2, !any(is.na(rng)))
-      from <- as.Date(rng[1]); to <- min(as.Date(rng[2]), Sys.Date())
-      db <- amion_blocks_r(); req(nrow(db) > 0)
-
-      # Scheduled days in range, dropping days that are entirely off in Amion.
-      off       <- tapply(db$source %in% .DUTY_OFF_SOURCES, db$Date, all)
-      off_dates <- as.Date(names(off)[off])
-      days <- sort(unique(db$Date[db$Date >= from & db$Date <= to &
-                                    !db$Date %in% off_dates]))
-      covered <- as.Date(entries_r()$dh_date, origin = "1970-01-01")
-      days <- days[!days %in% covered]
+      days <- .scheduled_days(rng[1], rng[2])
 
       if (length(days) == 0) {
         batch_result(list(ok = TRUE,
@@ -402,8 +482,69 @@ mod_duty_hour_confirm_server <- function(id, resident_id, entries_r, amion_block
         if (n_skip > 0) sprintf(" (%d skipped — no Amion schedule, or the save failed)", n_skip) else "")))
     })
 
+    observeEvent(input$batch_edit_apply, {
+      rng <- input$batch_edit_range
+      req(length(rng) == 2, !any(is.na(rng)))
+      start_colon <- input$batch_edit_start
+      end_colon   <- input$batch_edit_end
+      if (is.null(start_colon) || is.null(end_colon) ||
+          !nzchar(start_colon) || !nzchar(end_colon)) {
+        batch_edit_result(list(ok = FALSE,
+          text = "Enter both a start time and an end time first."))
+        return()
+      }
+      hrs <- duty_hour_duration(.time_to_hhmm(start_colon), .time_to_hhmm(end_colon))
+      if (is.na(hrs)) {
+        batch_edit_result(list(ok = FALSE, text = "Couldn't read those start/end times."))
+        return()
+      }
+      category <- input$batch_edit_category
+      moon  <- suppressWarnings(as.numeric(input$batch_edit_moon))
+      home  <- suppressWarnings(as.numeric(input$batch_edit_home))
+      notes <- input$batch_edit_notes
+      notes <- if (is.null(notes) || !nzchar(trimws(notes))) NA_character_ else notes
+
+      days <- .scheduled_days(rng[1], rng[2])
+      if (length(days) == 0) {
+        batch_edit_result(list(ok = TRUE,
+          text = "Nothing to apply — every scheduled day in that range is already saved (or off)."))
+        return()
+      }
+
+      next_inst <- max(c(0, entries_r()$redcap_repeat_instance), na.rm = TRUE)
+      n_ok <- 0L; n_skip <- 0L
+      shiny::withProgress(message = "Applying duty hours…", value = 0, {
+        for (i in seq_along(days)) {
+          d <- as.Date(days[i], origin = "1970-01-01")
+          shiny::incProgress(1 / length(days), detail = format(d, "%b %d"))
+          next_inst <- next_inst + 1
+          fields <- .dh_fields(d, category, start_colon, end_colon, round(hrs, 2),
+                               if (is.na(moon)) NA else moon,
+                               if (is.na(home)) NA else home,
+                               notes, "Resident entered")
+          res <- gmed::rc_save_instance(resident_id(), "duty_hour_log", next_inst, fields,
+                                        redcap_url = redcap_url, rdm_token = rdm_token)
+          if (isTRUE(res$success)) n_ok <- n_ok + 1L
+          else { n_skip <- n_skip + 1L; next_inst <- next_inst - 1 }
+        }
+      })
+
+      refresh(refresh() + 1)
+      batch_edit_result(list(ok = n_ok > 0, text = sprintf(
+        "Applied %.1fh (%s, %s–%s) to %d day%s%s.",
+        round(hrs, 2), category, start_colon, end_colon,
+        n_ok, if (n_ok == 1) "" else "s",
+        if (n_skip > 0) sprintf(" (%d skipped — already saved, off, or the save failed)", n_skip) else "")))
+    })
+
     output$batch_status <- renderUI({
       r <- batch_result(); if (is.null(r)) return(NULL)
+      tags$p(class = paste0("mt-2 small ", if (isTRUE(r$ok)) "text-success" else "text-danger"),
+             r$text)
+    })
+
+    output$batch_edit_status <- renderUI({
+      r <- batch_edit_result(); if (is.null(r)) return(NULL)
       tags$p(class = paste0("mt-2 small ", if (isTRUE(r$ok)) "text-success" else "text-danger"),
              r$text)
     })
