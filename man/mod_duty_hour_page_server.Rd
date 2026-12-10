@@ -24,7 +24,7 @@ mod_duty_hour_page_server(
 \item{redcap_url}{REDCap base URL.}
 
 \item{queue_from}{Optional first date for the confirm form's queue (a
-Date or a reactive); see \code{mod_duty_hour_confirm_server}. `NULL`
+Date or a reactive); see \code{mod_duty_hour_confirm_server}. \code{NULL}
 (default) queues every unconfirmed past day.}
 
 \item{queue_through, skip_off_days}{Optional queue limits; see
